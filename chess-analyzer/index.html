@@ -1,0 +1,768 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Chess Vision</title>
+<style>
+body{margin:0;background:#0f172a;color:#fff;font-family:Arial}
+header{display:flex;justify-content:space-between;padding:20px 40px;background:#111827}
+nav a{color:#fff;text-decoration:none;margin-left:20px}
+.hero{padding:50px;text-align:center}
+.btn{display:inline-block;padding:12px 24px;background:#22c55e;color:#000;text-decoration:none;border-radius:8px;font-weight:bold}
+.container{display:grid;grid-template-columns:2fr 1fr;gap:30px;padding:40px;max-width:1200px;margin:auto}
+#board{width:560px;max-width:100%;margin:auto}
+.panel{background:#1e293b;padding:20px;border-radius:10px}
+textarea{width:100%;height:180px;background:#0f172a;color:#fff;border:1px solid #334155;padding:10px}
+.progress{height:18px;background:#334155;border-radius:10px;overflow:hidden}
+.progress div{height:100%;width:50%;background:#22c55e}
+footer{text-align:center;padding:20px;background:#111827;margin-top:30px}
+
+</style>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@chrisoakman/chessboardjs@1.0.0/dist/chessboard-1.0.0.min.css">
+</head>
+<body>
+<header>
+<h2>♟ Chess Vision</h2>
+<nav>
+<a href="#">Home</a><a href="#">Analysis</a><a href="#">Games</a>
+</nav>
+</header>
+
+<section class="hero">
+<h1>Analyze Your Chess Games</h1>
+<p>Professional chess analysis with a clean interface.</p>
+<a class="btn" href="#">Start Analysis</a>
+</section>
+
+<div class="container">
+<div>
+<div id="board"></div>
+</div>
+
+<div class="panel">
+<h3>Import PGN</h3>
+<textarea id="pgnInput" placeholder="Paste your PGN here..."></textarea>
+
+
+<br><br>
+
+<button class="btn" id="loadPGN">
+Load PGN
+</button>
+
+<p id="status"></p>
+<h3>Evaluation</h3>
+<div class="progress"><div></div></div>
+<p>+0.00</p>
+<h3>Moves</h3>
+<div id="moves">No moves loaded.</div>
+</div>
+</div>
+<div class="controls">
+    <button id="firstBtn">⏮ First</button>
+    <button id="prevBtn">◀ Previous</button>
+    <button id="nextBtn">▶ Next</button>
+    <button id="lastBtn">⏭ Last</button>
+</div>
+<footer>© 2026 Chess Vision</footer>
+
+<script src="https://code.jquery.com/jquery-3.7.1.min.js"></script>
+
+<script src="https://cdn.jsdelivr.net/npm/@chrisoakman/chessboardjs@1.0.0/dist/chessboard-1.0.0.min.js"></script>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/chess.js/0.10.3/chess.min.js"></script>
+
+<script>
+    (function() {
+        'use strict';
+
+        // --- DOM refs ---
+        const $board = document.getElementById('board');
+        const pgnInput = document.getElementById('pgnInput');
+        const loadBtn = document.getElementById('loadPgnBtn');
+        const analyzeBtn = document.getElementById('analyzeBtn');
+        const stopBtn = document.getElementById('stopBtn');
+        const statusEl = document.getElementById('status');
+        const engineStatus = document.getElementById('engineStatus');
+
+        const whiteName = document.getElementById('whiteName');
+        const blackName = document.getElementById('blackName');
+        const resultDisplay = document.getElementById('resultDisplay');
+        const depthDisplay = document.getElementById('depthDisplay');
+        const moveCounter = document.getElementById('moveCounter');
+        const evalText = document.getElementById('evalText');
+        const evalBar = document.getElementById('evalBar');
+
+        const movesList = document.getElementById('movesList');
+        const movesCount = document.getElementById('movesCount');
+        const progressWrap = document.getElementById('progressWrap');
+        const progressFill = document.getElementById('progressFill');
+        const progressLabel = document.getElementById('progressLabel');
+
+        const cntBrilliant = document.getElementById('cntBrilliant');
+        const cntGreat = document.getElementById('cntGreat');
+        const cntBest = document.getElementById('cntBest');
+        const cntGood = document.getElementById('cntGood');
+        const cntInaccuracy = document.getElementById('cntInaccuracy');
+        const cntMistake = document.getElementById('cntMistake');
+        const cntBlunder = document.getElementById('cntBlunder');
+
+        // --- App state ---
+        let game = new Chess();
+        let moveHistory = [];
+        let currentMoveIndex = 0;
+        let board = null;
+        let isAnalyzing = false;
+        let stopRequested = false;
+        let analysisResults = [];
+
+        // --- Stockfish (Blob Worker) ---
+        let stockfishWorker = null;
+        let workerReady = false;
+        let pendingEngineRequests = [];
+        let isProcessingEngineRequest = false;
+        let currentEngineRequest = null;
+        let currentEngineInfo = null;
+        let engineEvalTimeout = null;
+        let stockfishInitPromise = null;
+
+        // --- Chessboard ---
+        board = Chessboard('board', {
+            position: 'start',
+            pieceTheme: 'https://chessboardjs.com/img/chesspieces/wikipedia/{piece}.png',
+            draggable: true,
+            onDragStart: onDragStart,
+            onDrop: onDrop,
+            onSnapEnd: onSnapEnd,
+        });
+
+        function onDragStart(source, piece, position, orientation) {
+            if (currentMoveIndex !== moveHistory.length) return false;
+            if (game.game_over()) return false;
+            if ((game.turn() === 'w' && piece.search(/^b/) !== -1) ||
+                (game.turn() === 'b' && piece.search(/^w/) !== -1)) {
+                return false;
+            }
+            return true;
+        }
+
+        function onDrop(source, target) {
+            const move = game.move({ from: source, to: target, promotion: 'q' });
+            if (move === null) return 'snapback';
+            moveHistory.push(move.san);
+            currentMoveIndex = moveHistory.length;
+            analysisResults = analysisResults.slice(0, currentMoveIndex);
+            updateBoard();
+            renderMovesList();
+            updateStats();
+            analyzeBtn.disabled = false;
+            statusEl.textContent = 'Move played: ' + move.san;
+            statusEl.style.color = '#22c55e';
+            clearAnnotations();
+        }
+
+        function onSnapEnd() { board.position(game.fen()); }
+
+        // --- Utilities ---
+        function clearAnnotations() {
+            document.querySelectorAll('.annotation-badge').forEach(el => el.remove());
+        }
+
+        // --- Material calculation ---
+        function getMaterialValue(fen, color) {
+            const tmp = new Chess(fen);
+            const boardArr = tmp.board();
+            let value = 0;
+            const pieces = { p: 100, n: 300, b: 300, r: 500, q: 900 };
+            for (let row of boardArr) {
+                for (let sq of row) {
+                    if (sq) {
+                        const isWhite = sq.color === 'w';
+                        if ((color === 'w' && isWhite) || (color === 'b' && !isWhite)) {
+                            value += pieces[sq.type] || 0;
+                        }
+                    }
+                }
+            }
+            return value;
+        }
+
+        function normalizeScoreForPlayer(score, player) {
+            if (score === null || score === undefined || isNaN(score)) return null;
+            return player === 'w' ? score : -score;
+        }
+
+        // --- Improved classification logic (engine-based) ---
+        function classifyMove(lossCp, evalBefore, evalAfter, moveObj) {
+            if (lossCp === null || lossCp === undefined) return 'unknown';
+
+            const improved = evalAfter - evalBefore;
+            const isTactical = !!moveObj.captured || moveObj.san.includes('+') || moveObj.san.includes('#') || moveObj.san.includes('x') || !!moveObj.promotion;
+
+            if (lossCp <= -45) return 'brilliant';
+            if (lossCp <= -20) return 'great';
+            if (lossCp <= 15) return 'best';
+            if (lossCp <= 60) return 'good';
+            if (lossCp <= 160) return 'inaccuracy';
+            if (lossCp <= 320) return 'mistake';
+            return 'blunder';
+        }
+
+        // --- Update board & UI ---
+        function updateBoard() {
+            const t = new Chess();
+            for (let i = 0; i < currentMoveIndex; i++) t.move(moveHistory[i]);
+            board.position(t.fen());
+            game = t;
+            moveCounter.textContent = currentMoveIndex + ' / ' + moveHistory.length;
+            updateEvalDisplay();
+            renderMovesList();
+            showAnnotationOnBoard(currentMoveIndex);
+        }
+
+        function updateEvalDisplay() {
+            let score = 0;
+            if (analysisResults.length > 0 && currentMoveIndex > 0 && currentMoveIndex <= analysisResults.length) {
+                const res = analysisResults[currentMoveIndex - 1];
+                if (res && res.evalAfter !== undefined && res.evalAfter !== null) {
+                    score = res.evalAfter / 100;
+                } else if (res && res.evalBefore !== undefined && res.evalBefore !== null) {
+                    score = res.evalBefore / 100;
+                }
+            }
+            evalText.textContent = score.toFixed(2);
+            const pct = Math.max(2, Math.min(98, 50 + (score / 5) * 50));
+            evalBar.style.width = pct + '%';
+        }
+
+        function showAnnotationOnBoard(moveIndex) {
+            clearAnnotations();
+            if (moveIndex <= 0 || moveIndex > analysisResults.length) return;
+            const result = analysisResults[moveIndex - 1];
+            if (!result || result.classification === 'unknown') return;
+
+            const symbolMap = {
+                'brilliant': '!!',
+                'great': '!',
+                'best': '✓',
+                'good': '=',
+                'inaccuracy': '?!',
+                'mistake': '?',
+                'blunder': '??'
+            };
+            const symbol = symbolMap[result.classification];
+            if (!symbol) return;
+
+            const moveObj = result.moveObj;
+            if (!moveObj) return;
+            const square = moveObj.to;
+            const squareEl = document.querySelector('#' + $board.id + ' .square-' + square);
+            if (!squareEl) return;
+            const rect = squareEl.getBoundingClientRect();
+            const boardRect = document.getElementById($board.id).getBoundingClientRect();
+            const left = rect.left - boardRect.left + rect.width / 2;
+            const top = rect.top - boardRect.top + 4;
+
+            const badge = document.createElement('div');
+            badge.className = 'annotation-badge';
+            badge.textContent = symbol;
+            badge.style.left = left + 'px';
+            badge.style.top = top + 'px';
+            const colorMap = {
+                'brilliant': '#a78bfa',
+                'great': '#60a5fa',
+                'best': '#22c55e',
+                'good': '#34d399',
+                'inaccuracy': '#f59e0b',
+                'mistake': '#fb923c',
+                'blunder': '#ef4444'
+            };
+            badge.style.color = colorMap[result.classification] || '#fff';
+            document.getElementById($board.id).style.position = 'relative';
+            document.getElementById($board.id).appendChild(badge);
+        }
+
+        function renderMovesList() {
+            movesList.innerHTML = '';
+            if (moveHistory.length === 0) {
+                movesList.innerHTML = '<span style="color:#64748b;font-size:13px;">No moves</span>';
+                movesCount.textContent = '0 moves';
+                return;
+            }
+            movesCount.textContent = moveHistory.length + ' moves';
+
+            const symbolMap = {
+                'brilliant': '!!',
+                'great': '!',
+                'best': '✓',
+                'good': '=',
+                'inaccuracy': '?!',
+                'mistake': '?',
+                'blunder': '??',
+                'unknown': ''
+            };
+
+            moveHistory.forEach((move, idx) => {
+                const chip = document.createElement('button');
+                chip.className = 'move-chip';
+                if (idx === currentMoveIndex - 1) chip.classList.add('active');
+
+                let classification = 'unknown';
+                if (analysisResults.length > idx && analysisResults[idx]) {
+                    classification = analysisResults[idx].classification || 'unknown';
+                }
+                const symbol = symbolMap[classification] || '';
+                const label = (symbol ? symbol + ' ' : '') + (idx + 1) + '. ' + move;
+                chip.textContent = label;
+                if (classification !== 'unknown') chip.classList.add(classification);
+                else chip.classList.add('unknown');
+                const result = analysisResults[idx] || null;
+                chip.title = 'Classification: ' + classification + (result && result.engineBestMove ? '\nBest: ' + result.engineBestMove : '');
+                chip.addEventListener('click', () => {
+                    currentMoveIndex = idx + 1;
+                    updateBoard();
+                });
+                movesList.appendChild(chip);
+            });
+            const active = movesList.querySelector('.move-chip.active');
+            if (active) active.scrollIntoView({ block: 'nearest', inline: 'center' });
+        }
+
+        function updateStats() {
+            const counts = { brilliant: 0, great: 0, best: 0, good: 0, inaccuracy: 0, mistake: 0, blunder: 0 };
+            analysisResults.forEach(r => {
+                if (r && r.classification && counts.hasOwnProperty(r.classification)) {
+                    counts[r.classification]++;
+                }
+            });
+            cntBrilliant.textContent = counts.brilliant;
+            cntGreat.textContent = counts.great;
+            cntBest.textContent = counts.best;
+            cntGood.textContent = counts.good;
+            cntInaccuracy.textContent = counts.inaccuracy;
+            cntMistake.textContent = counts.mistake;
+            cntBlunder.textContent = counts.blunder;
+        }
+
+        // --- Load PGN ---
+        function loadPGN(pgnText) {
+            try {
+                const tmp = new Chess();
+                if (!tmp.load_pgn(pgnText)) {
+                    statusEl.textContent = '❌ Invalid PGN';
+                    statusEl.style.color = '#ef4444';
+                    return false;
+                }
+                const h = tmp.header();
+                whiteName.textContent = h.White || 'Unknown';
+                blackName.textContent = h.Black || 'Unknown';
+                resultDisplay.textContent = h.Result || '*';
+                depthDisplay.textContent = '—';
+
+                const history = tmp.history({ verbose: true });
+                moveHistory = history.map(m => m.san);
+                currentMoveIndex = 0;
+                analysisResults = [];
+                game = tmp;
+                updateBoard();
+                renderMovesList();
+                updateStats();
+                updateEvalDisplay();
+                clearAnnotations();
+                statusEl.textContent = '✅ Loaded ' + moveHistory.length + ' moves';
+                statusEl.style.color = '#22c55e';
+                analyzeBtn.disabled = false;
+                return true;
+            } catch (e) {
+                statusEl.textContent = '❌ Error: ' + e.message;
+                statusEl.style.color = '#ef4444';
+                return false;
+            }
+        }
+
+        // ================================================================
+        // Stockfish (Blob Worker) - stronger and more structured
+        // ================================================================
+        async function initStockfish() {
+            if (stockfishInitPromise) return stockfishInitPromise;
+            stockfishInitPromise = new Promise(async (resolve, reject) => {
+                try {
+                    const response = await fetch('https://cdn.jsdelivr.net/npm/stockfish.js@10.0.2/stockfish.js');
+                    if (!response.ok) throw new Error('Failed to fetch stockfish.js');
+                    let scriptText = await response.text();
+                    const wasmUrl = 'https://cdn.jsdelivr.net/npm/stockfish.js@10.0.2/stockfish.wasm';
+                    scriptText = `var Module = { locateFile: function() { return '${wasmUrl}'; } }; ${scriptText}`;
+                    const blob = new Blob([scriptText], { type: 'application/javascript' });
+                    const blobUrl = URL.createObjectURL(blob);
+                    stockfishWorker = new Worker(blobUrl);
+                    URL.revokeObjectURL(blobUrl);
+
+                    stockfishWorker.onmessage = function(e) {
+                        const msg = typeof e.data === 'string' ? e.data.trim() : '';
+                        if (!msg) return;
+
+                        if (msg.includes('readyok')) {
+                            workerReady = true;
+                            if (window._stockfishResolve) {
+                                window._stockfishResolve();
+                                window._stockfishResolve = null;
+                                window._stockfishReject = null;
+                            }
+                            return;
+                        }
+
+                        if (msg.includes('info')) {
+                            parseEngineInfo(msg);
+                            return;
+                        }
+
+                        if (msg.includes('bestmove')) {
+                            if (currentEngineRequest) {
+                                const req = currentEngineRequest;
+                                currentEngineRequest = null;
+                                isProcessingEngineRequest = false;
+                                if (engineEvalTimeout) {
+                                    clearTimeout(engineEvalTimeout);
+                                    engineEvalTimeout = null;
+                                }
+                                const bestMove = msg.split(' ')[1] || null;
+                                req.resolve({
+                                    score: currentEngineInfo && currentEngineInfo.score !== undefined ? currentEngineInfo.score : null,
+                                    mate: currentEngineInfo && currentEngineInfo.mate !== undefined ? currentEngineInfo.mate : null,
+                                    bestMove: bestMove,
+                                    pv: currentEngineInfo && currentEngineInfo.pv ? currentEngineInfo.pv : ''
+                                });
+                                processNextEngineRequest();
+                            }
+                            return;
+                        }
+                    };
+
+                    stockfishWorker.onerror = function(err) {
+                        if (window._stockfishReject) {
+                            window._stockfishReject(new Error('Worker error: ' + err.message));
+                            window._stockfishResolve = null;
+                            window._stockfishReject = null;
+                        }
+                    };
+
+                    stockfishWorker.postMessage('uci');
+                    stockfishWorker.postMessage('setoption name UCI_LimitStrength value false');
+                    stockfishWorker.postMessage('setoption name Skill Level value 20');
+                    stockfishWorker.postMessage('setoption name Threads value 2');
+                    stockfishWorker.postMessage('setoption name Hash value 256');
+                    stockfishWorker.postMessage('isready');
+
+                    const timeout = setTimeout(() => {
+                        if (!workerReady) {
+                            reject(new Error('Stockfish initialization timeout'));
+                            window._stockfishResolve = null;
+                            window._stockfishReject = null;
+                        }
+                    }, 15000);
+
+                    window._stockfishResolve = () => {
+                        clearTimeout(timeout);
+                        resolve();
+                    };
+                    window._stockfishReject = (err) => {
+                        clearTimeout(timeout);
+                        reject(err);
+                    };
+
+                } catch (err) {
+                    reject(err);
+                }
+            });
+            return stockfishInitPromise;
+        }
+
+        function parseEngineInfo(msg) {
+            const parts = msg.split(' ');
+            let score = null;
+            let mate = null;
+            let pv = '';
+            let inPv = false;
+
+            for (let i = 0; i < parts.length; i++) {
+                const token = parts[i];
+                if (token === 'score') {
+                    if (parts[i + 1] === 'cp') {
+                        score = parseInt(parts[i + 2], 10);
+                    } else if (parts[i + 1] === 'mate') {
+                        mate = parseInt(parts[i + 2], 10);
+                    }
+                } else if (token === 'pv') {
+                    inPv = true;
+                } else if (inPv) {
+                    pv += (pv ? ' ' : '') + token;
+                }
+            }
+
+            currentEngineInfo = { score, mate, pv };
+        }
+
+        function evaluatePosition(fen, depth = 16, moveTime = 900, moves = []) {
+            return new Promise((resolve, reject) => {
+                if (!workerReady || !stockfishWorker) {
+                    reject(new Error('Stockfish not ready'));
+                    return;
+                }
+                pendingEngineRequests.push({ fen, depth, moveTime, moves, resolve, reject });
+                processNextEngineRequest();
+            });
+        }
+
+        function processNextEngineRequest() {
+            if (isProcessingEngineRequest || pendingEngineRequests.length === 0) return;
+            if (stopRequested) {
+                pendingEngineRequests.forEach(item => item.reject(new Error('Analysis stopped')));
+                pendingEngineRequests = [];
+                return;
+            }
+
+            isProcessingEngineRequest = true;
+            const item = pendingEngineRequests.shift();
+            currentEngineRequest = item;
+            currentEngineInfo = null;
+
+            try {
+                let cmd = 'position fen ' + item.fen;
+                if (item.moves && item.moves.length) {
+                    cmd += ' moves ' + item.moves.join(' ');
+                }
+                stockfishWorker.postMessage(cmd);
+                stockfishWorker.postMessage('go movetime ' + item.moveTime);
+
+                engineEvalTimeout = setTimeout(() => {
+                    if (currentEngineRequest === item) {
+                        item.resolve({ score: null, mate: null, bestMove: null, pv: '' });
+                        currentEngineRequest = null;
+                        isProcessingEngineRequest = false;
+                        if (engineEvalTimeout) {
+                            clearTimeout(engineEvalTimeout);
+                            engineEvalTimeout = null;
+                        }
+                        processNextEngineRequest();
+                    }
+                }, 12000);
+            } catch (err) {
+                item.reject(err);
+                isProcessingEngineRequest = false;
+                if (engineEvalTimeout) {
+                    clearTimeout(engineEvalTimeout);
+                    engineEvalTimeout = null;
+                }
+                processNextEngineRequest();
+            }
+        }
+
+        // --- Main Analysis ---
+        async function analyzeGame() {
+            if (moveHistory.length === 0) {
+                statusEl.textContent = '⚠️ No moves to analyze';
+                statusEl.style.color = '#f59e0b';
+                return;
+            }
+            if (isAnalyzing) return;
+
+            if (!workerReady) {
+                statusEl.textContent = '⏳ Initializing Stockfish WASM...';
+                statusEl.style.color = '#facc15';
+                engineStatus.textContent = '⏳ Loading...';
+                try {
+                    await initStockfish();
+                    engineStatus.textContent = '🧠 Stockfish ready';
+                } catch (err) {
+                    statusEl.textContent = '❌ Stockfish init failed: ' + err.message;
+                    statusEl.style.color = '#ef4444';
+                    engineStatus.textContent = '❌ Failed';
+                    analyzeBtn.disabled = true;
+                    return;
+                }
+            }
+
+            isAnalyzing = true;
+            stopRequested = false;
+            analyzeBtn.disabled = true;
+            stopBtn.disabled = false;
+            progressWrap.style.display = 'flex';
+            statusEl.textContent = '🔍 Analyzing with engine...';
+            statusEl.style.color = '#facc15';
+
+            analysisResults = [];
+            const total = moveHistory.length;
+
+            const positions = [];
+            const replay = new Chess();
+            for (let i = 0; i < total; i++) {
+                positions.push(replay.fen());
+                replay.move(moveHistory[i]);
+            }
+            positions.push(replay.fen());
+
+            const moveObjects = [];
+            const replay2 = new Chess();
+            for (let i = 0; i < total; i++) {
+                moveObjects.push(replay2.move(moveHistory[i]));
+            }
+
+            const depth = 16;
+            depthDisplay.textContent = depth;
+
+            for (let i = 0; i < total; i++) {
+                if (stopRequested) break;
+
+                const fenBefore = positions[i];
+                const fenAfter = positions[i + 1];
+                const moveObj = moveObjects[i];
+                const turnBefore = fenBefore.split(' ')[1];
+                const player = turnBefore === 'w' ? 'w' : 'b';
+
+                const bestResult = await evaluatePosition(fenBefore, depth, 900, []);
+                const playedResult = await evaluatePosition(fenBefore, depth, 900, [moveObj.uci]);
+
+                const evalBefore = normalizeScoreForPlayer(bestResult && bestResult.score !== null ? bestResult.score : null, player);
+                const evalAfter = normalizeScoreForPlayer(playedResult && playedResult.score !== null ? playedResult.score : null, player);
+
+                let lossCp = null;
+                if (evalBefore !== null && evalAfter !== null) {
+                    lossCp = evalBefore - evalAfter; // positive means played move is worse than the engine-best move
+                }
+
+                const materialBefore = getMaterialValue(fenBefore, player);
+                const materialAfter = getMaterialValue(fenAfter, player);
+                const materialDiff = materialAfter - materialBefore;
+
+                const classification = classifyMove(lossCp, evalBefore, evalAfter, moveObj);
+
+                analysisResults.push({
+                    move: moveHistory[i],
+                    moveObj: moveObj,
+                    fenBefore: fenBefore,
+                    fenAfter: fenAfter,
+                    evalBefore: evalBefore,
+                    evalAfter: evalAfter,
+                    classification: classification,
+                    lossCp: lossCp,
+                    materialDiff: materialDiff,
+                    engineBestMove: bestResult && bestResult.bestMove ? bestResult.bestMove : null,
+                    engineBestLine: bestResult && bestResult.pv ? bestResult.pv : null
+                });
+
+                const pct = Math.round(((i + 1) / total) * 100);
+                progressFill.style.width = pct + '%';
+                progressLabel.textContent = pct + '%';
+                statusEl.textContent = '⏳ Analyzing move ' + (i + 1) + '/' + total + '...';
+            }
+
+            if (stopRequested) {
+                statusEl.textContent = '⏹ Stopped';
+                statusEl.style.color = '#f59e0b';
+                isAnalyzing = false;
+                analyzeBtn.disabled = false;
+                stopBtn.disabled = true;
+                progressWrap.style.display = 'none';
+                return;
+            }
+
+            renderMovesList();
+            updateStats();
+            updateEvalDisplay();
+            showAnnotationOnBoard(currentMoveIndex);
+
+            statusEl.textContent = '✅ Analysis complete — engine evaluated each move against the best line';
+            statusEl.style.color = '#22c55e';
+            isAnalyzing = false;
+            analyzeBtn.disabled = false;
+            stopBtn.disabled = true;
+            progressWrap.style.display = 'none';
+            depthDisplay.textContent = depth;
+            engineStatus.textContent = '🧠 Stockfish ready (depth ' + depth + ')';
+        }
+
+        function stopAnalysis() {
+            if (isAnalyzing) {
+                stopRequested = true;
+                statusEl.textContent = '⏹ Stopping...';
+                statusEl.style.color = '#f59e0b';
+                pendingEngineRequests = [];
+                currentEngineRequest = null;
+                isProcessingEngineRequest = false;
+                if (engineEvalTimeout) {
+                    clearTimeout(engineEvalTimeout);
+                    engineEvalTimeout = null;
+                }
+            }
+        }
+
+        // --- Event listeners ---
+        loadBtn.addEventListener('click', function() {
+            const text = pgnInput.value.trim();
+            if (!text) {
+                statusEl.textContent = '⚠️ Please paste PGN';
+                statusEl.style.color = '#f59e0b';
+                return;
+            }
+            stopAnalysis();
+            analysisResults = [];
+            loadPGN(text);
+            renderMovesList();
+            updateStats();
+            clearAnnotations();
+        });
+
+        analyzeBtn.addEventListener('click', analyzeGame);
+        stopBtn.addEventListener('click', function() {
+            stopAnalysis();
+            stopBtn.disabled = true;
+            analyzeBtn.disabled = false;
+        });
+
+        document.getElementById('firstBtn').addEventListener('click', function() {
+            currentMoveIndex = 0;
+            updateBoard();
+            clearAnnotations();
+        });
+        document.getElementById('prevBtn').addEventListener('click', function() {
+            if (currentMoveIndex > 0) {
+                currentMoveIndex--;
+                updateBoard();
+            }
+        });
+        document.getElementById('nextBtn').addEventListener('click', function() {
+            if (currentMoveIndex < moveHistory.length) {
+                currentMoveIndex++;
+                updateBoard();
+            }
+        });
+        document.getElementById('lastBtn').addEventListener('click', function() {
+            currentMoveIndex = moveHistory.length;
+            updateBoard();
+            clearAnnotations();
+        });
+
+        // --- Example PGN ---
+        const example =
+            '1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 4. Ba4 Nf6 5. O-O Be7 6. Re1 b5 7. Bb3 d6 8. c3 O-O 9. h3 Nb8 10. d4 Nbd7 11. Nbd2 Bb7 12. Bc2 Re8 13. Nf1 Bf8 14. Ng3 g6 15. Bg5 h6 16. Be3 c5 17. d5 c4 18. b3 cxb3 19. axb3 Rc8 20. Qd2 Qc7 21. Rad1 Rc5 22. Nh2 Rec8 23. Nf1 Ne5 24. Qe2 Nfd7 25. f4 Nc4 26. Bd4 Ndb6 27. Be3 R5c7 28. Bg4 Na5 29. Bxd7 Rxd7 30. Qe3 b4 31. c4 Qb7 32. Qf3 Bd8 33. Qe2 Bc8 34. Nd2 Nb7 35. Nf3 Nc5 36. Bxc5 dxc5 37. e5 Rc7 38. Qe4 Bd7 39. Qf5 Bxf5 40. exf6 Rc6 41. Ne5 Rxf6 42. Nxd7 Rf7 43. Ne5 Rf8 44. Ng4 Qb6 45. Kf2 Qd8 46. Ne3 Qg5 47. Nf3 Qd8 48. Ng4 Qg5 49. Nf3 Qd8 1/2-1/2';
+        pgnInput.value = example;
+        loadPGN(example);
+        renderMovesList();
+        updateStats();
+
+        // Init Stockfish
+        initStockfish().then(() => {
+            engineStatus.textContent = '🧠 Stockfish ready (depth 16)';
+            analyzeBtn.disabled = false;
+        }).catch(err => {
+            engineStatus.textContent = '⚠️ Stockfish unavailable';
+            analyzeBtn.disabled = true;
+            console.warn('Stockfish init error:', err);
+        });
+
+        updateBoard();
+        window.__chess = { loadPGN, analyzeGame, stopAnalysis, board, game, moveHistory, analysisResults };
+
+    })();
+</script>
